@@ -75,6 +75,7 @@ namespace KeyBlock
         private Button _toggle;
         private Label _msStatus;
         private Button _msToggle;
+        private Button _allToggle;
         private Label _remote;
         private NotifyIcon _tray;
         private bool _reallyClose = false;
@@ -93,7 +94,7 @@ namespace KeyBlock
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             StartPosition = FormStartPosition.Manual;
             Location = new Point(60, 60);
-            Size = new Size(330, 300);
+            Size = new Size(330, 356);
             TopMost = true;
             ShowInTaskbar = false;
             MinimizeBox = false;
@@ -129,9 +130,17 @@ namespace KeyBlock
             _msToggle.Click += delegate { SetMouseBlocking(!MouseBlocking, true); };
             Controls.Add(_msToggle);
 
+            _allToggle = new Button();
+            _allToggle.Text = "全部屏蔽（键盘 + 鼠标）";
+            _allToggle.Location = new Point(16, 166);
+            _allToggle.Size = new Size(298, 42);
+            _allToggle.Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold);
+            _allToggle.Click += delegate { SetAll(!(Blocking && MouseBlocking), true); };
+            Controls.Add(_allToggle);
+
             _remote = new Label();
             _remote.Text = "远程：未配置";
-            _remote.Location = new Point(16, 166);
+            _remote.Location = new Point(16, 218);
             _remote.Size = new Size(300, 20);
             _remote.Font = new Font("Microsoft YaHei UI", 9f);
             _remote.ForeColor = Color.DimGray;
@@ -139,7 +148,7 @@ namespace KeyBlock
 
             Label hint = new Label();
             hint.Text = "屏蔽只拦本机物理设备；Sunshine/Moonlight 串流输入不受影响。\r\n键盘鼠标都屏蔽时，用手机上的远程开关页恢复；Ctrl+Alt+Del 永远有效。\r\n点 X 缩到托盘。";
-            hint.Location = new Point(16, 190);
+            hint.Location = new Point(16, 242);
             hint.Size = new Size(300, 58);
             hint.Font = new Font("Microsoft YaHei UI", 8.5f);
             hint.ForeColor = Color.DimGray;
@@ -156,6 +165,7 @@ namespace KeyBlock
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("切换键盘屏蔽", null, delegate { SetBlocking(!Blocking, true); });
             menu.Items.Add("切换鼠标屏蔽", null, delegate { SetMouseBlocking(!MouseBlocking, true); });
+            menu.Items.Add("全部屏蔽 / 恢复", null, delegate { SetAll(!(Blocking && MouseBlocking), true); });
             menu.Items.Add("显示窗口", null, delegate { ShowWindow(); });
             menu.Items.Add("退出", null, delegate { _reallyClose = true; Close(); });
             _tray.ContextMenuStrip = menu;
@@ -268,6 +278,14 @@ namespace KeyBlock
             RefreshUi();
         }
 
+        public void SetAll(bool on, bool pushRemote)
+        {
+            Blocking = on;
+            MouseBlocking = on;
+            if (pushRemote) PushRemote("{\"kb\":" + (on ? "true" : "false") + ",\"mouse\":" + (on ? "true" : "false") + "}");
+            RefreshUi();
+        }
+
         private void RefreshUi()
         {
             if (InvokeRequired)
@@ -281,6 +299,7 @@ namespace KeyBlock
             _msStatus.Text = MouseBlocking ? "鼠标：已屏蔽（本地鼠标无反应）" : "鼠标：未屏蔽";
             _msStatus.ForeColor = MouseBlocking ? Color.Firebrick : Color.ForestGreen;
             _msToggle.Text = MouseBlocking ? "恢复本地鼠标" : "屏蔽本地鼠标";
+            _allToggle.Text = (Blocking && MouseBlocking) ? "全部恢复" : "全部屏蔽（键盘 + 鼠标）";
             _remote.Text = "远程：" + _remoteState;
             bool any = Blocking || MouseBlocking;
             _tray.Text = "键盘" + (Blocking ? "已屏蔽" : "未屏蔽") + " / 鼠标" + (MouseBlocking ? "已屏蔽" : "未屏蔽");
@@ -410,6 +429,8 @@ namespace KeyBlock
                                 else if (cmd == "MSON") { SetMouseBlocking(true, true); resp = "OK " + StateString(); }
                                 else if (cmd == "MSOFF") { SetMouseBlocking(false, true); resp = "OK " + StateString(); }
                                 else if (cmd == "MSTOGGLE") { SetMouseBlocking(!MouseBlocking, true); resp = "OK " + StateString(); }
+                                else if (cmd == "ALLON") { SetAll(true, true); resp = "OK " + StateString(); }
+                                else if (cmd == "ALLOFF") { SetAll(false, true); resp = "OK " + StateString(); }
                                 sw.WriteLine(resp);
                                 sw.Flush();
                             }

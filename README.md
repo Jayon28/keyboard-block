@@ -15,7 +15,7 @@ A tiny one-click tool to block your local physical keyboard & mouse (cat-proof y
 
 ## 功能 / Features
 
-- 大按钮一键切换屏蔽 / 恢复（键盘、鼠标各一个开关），窗口置顶
+- 大按钮一键切换屏蔽 / 恢复（键盘、鼠标各一个开关，外加一个“全部屏蔽”总开关），窗口置顶
 - 点 X 不退出，缩到系统托盘；托盘右键菜单才是真退出
 - 托盘图标按状态变身：**绿色键盘 = 未屏蔽**，**红色 + 禁止斜杠 = 已屏蔽**（任一设备被屏蔽即变红），瞟一眼就知道
 - 鼠标屏蔽同样只拦物理鼠标（移动 / 按键 / 滚轮），串流注入的鼠标照常
@@ -27,7 +27,7 @@ A tiny one-click tool to block your local physical keyboard & mouse (cat-proof y
 
 `worker.js` 是一个 Cloudflare Worker：它同时提供一个静态开关页和一个受密钥保护的状态变量（存在 Durable Object 里）。
 
-- `GET /` — 开关页（键盘 / 鼠标两个开关）
+- `GET /` — 开关页（键盘 / 鼠标 / 全部屏蔽三个开关）
 - `GET /state` — 读变量：`{"kb":false,"mouse":false}`（需请求头 `X-Key: <密钥>`）
 - `POST /set` — 改变量：请求体 `{"kb":true}` 等（需 `X-Key`）
 

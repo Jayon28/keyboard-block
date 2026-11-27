@@ -35,6 +35,10 @@ const PAGE = `<!DOCTYPE html>
   <div><div class="name">本地鼠标</div><div class="state" id="msState">读取中…</div></div>
   <label class="switch"><input type="checkbox" id="ms"><span class="track"></span></label>
 </div>
+<div class="card">
+  <div><div class="name">全部屏蔽</div><div class="state" id="allState">键盘 + 鼠标一起</div></div>
+  <label class="switch"><input type="checkbox" id="all"><span class="track"></span></label>
+</div>
 
 <div class="err" id="err"></div>
 <div id="keyrow" style="display:none">
@@ -61,10 +65,13 @@ async function api(path, opts) {
 function render(s) {
   $('kb').checked = !!s.kb;
   $('ms').checked = !!s.mouse;
+  $('all').checked = !!s.kb && !!s.mouse;
   $('kbState').textContent = s.kb ? '已屏蔽' : '未屏蔽';
   $('kbState').className = 'state' + (s.kb ? ' on' : '');
   $('msState').textContent = s.mouse ? '已屏蔽' : '未屏蔽';
   $('msState').className = 'state' + (s.mouse ? ' on' : '');
+  $('allState').textContent = (s.kb && s.mouse) ? '已全部屏蔽' : '键盘 + 鼠标一起';
+  $('allState').className = 'state' + ((s.kb && s.mouse) ? ' on' : '');
 }
 async function refresh() {
   if (!KEY) return;
@@ -77,6 +84,7 @@ async function setVar(patch) {
 }
 $('kb').addEventListener('change', e => setVar({ kb: e.target.checked }));
 $('ms').addEventListener('change', e => setVar({ mouse: e.target.checked }));
+$('all').addEventListener('change', e => setVar({ kb: e.target.checked, mouse: e.target.checked }));
 refresh();
 setInterval(refresh, 3000);
 </script>
