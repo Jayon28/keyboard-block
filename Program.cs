@@ -16,14 +16,16 @@ namespace KeyBlock
         static Mutex _mutex;
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
             bool created;
             _mutex = new Mutex(true, "KeyBlockSingleInstance", out created);
             if (!created) return; // already running
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            bool tray = false;
+            foreach (string a in args) if (a == "--tray") tray = true;
+            Application.Run(new MainForm(tray));
         }
     }
 
@@ -79,6 +81,7 @@ namespace KeyBlock
         private Label _remote;
         private NotifyIcon _tray;
         private bool _reallyClose = false;
+        private bool _suppressFirstShow = false;
         private bool _trayTipShown = false;
         private Icon _iconOff;
         private Icon _iconOn;
@@ -88,8 +91,9 @@ namespace KeyBlock
         private string _key = "";
         private volatile string _remoteState = "未配置";
 
-        public MainForm()
+        public MainForm(bool startInTray)
         {
+            _suppressFirstShow = startInTray;
             Text = "键盘鼠标屏蔽";
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             StartPosition = FormStartPosition.Manual;
@@ -200,6 +204,17 @@ namespace KeyBlock
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
+        }
+
+        // With --tray (autostart), swallow the very first show so no window ever pops up.
+        protected override void SetVisibleCore(bool value)
+        {
+            if (_suppressFirstShow)
+            {
+                _suppressFirstShow = false;
+                value = false;
+            }
+            base.SetVisibleCore(value);
         }
 
         protected override void OnResize(EventArgs e)
