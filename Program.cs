@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -89,6 +89,9 @@ namespace KeyBlock
         // remote control config (KeyBlock.ini next to the exe)
         private string _endpoint = "";
         private string _key = "";
+        private volatile bool _devKbOff = false;
+        private volatile bool _devMsOff = false;
+        private readonly object _devLock = new object();
         private volatile string _remoteState = "未配置";
 
         public MainForm(bool startInTray)
@@ -177,6 +180,8 @@ namespace KeyBlock
 
             LoadConfig();
             InstallHooks();
+            // crash recovery: a previous run may have died with devices disabled
+            try { int n; uint err; SetClassDevices(GUID_CLASS_KEYBOARD, true, out n, out err); SetClassDevices(GUID_CLASS_MOUSE, true, out n, out err); LogDev("startup recovery: force-enabled kb/mouse devices"); } catch { }
             StartPipeServer();
             StartRemotePoll();
             RefreshUi();
@@ -193,6 +198,7 @@ namespace KeyBlock
                     }
                     return;
                 }
+                try { int n; uint err; SetClassDevices(GUID_CLASS_KEYBOARD, true, out n, out err); SetClassDevices(GUID_CLASS_MOUSE, true, out n, out err); LogDev("exit: devices restored"); } catch { }
                 if (_kbHook != IntPtr.Zero) UnhookWindowsHookEx(_kbHook);
                 if (_msHook != IntPtr.Zero) UnhookWindowsHookEx(_msHook);
                 _tray.Visible = false;
@@ -282,6 +288,7 @@ namespace KeyBlock
         public void SetBlocking(bool on, bool pushRemote)
         {
             Blocking = on;
+            ApplyDevices();
             if (pushRemote) PushRemote("{\"kb\":" + (on ? "true" : "false") + "}");
             RefreshUi();
         }
@@ -289,6 +296,7 @@ namespace KeyBlock
         public void SetMouseBlocking(bool on, bool pushRemote)
         {
             MouseBlocking = on;
+            ApplyDevices();
             if (pushRemote) PushRemote("{\"mouse\":" + (on ? "true" : "false") + "}");
             RefreshUi();
         }
@@ -297,6 +305,7 @@ namespace KeyBlock
         {
             Blocking = on;
             MouseBlocking = on;
+            ApplyDevices();
             if (pushRemote) PushRemote("{\"kb\":" + (on ? "true" : "false") + ",\"mouse\":" + (on ? "true" : "false") + "}");
             RefreshUi();
         }
@@ -308,10 +317,10 @@ namespace KeyBlock
                 BeginInvoke(new Action(RefreshUi));
                 return;
             }
-            _status.Text = Blocking ? "键盘：已屏蔽（本地键盘无反应）" : "键盘：未屏蔽";
+            _status.Text = Blocking ? (_devKbOff ? "键盘：已屏蔽（设备已禁用）" : "键盘：已屏蔽（本地键盘无反应）") : "键盘：未屏蔽";
             _status.ForeColor = Blocking ? Color.Firebrick : Color.ForestGreen;
             _toggle.Text = Blocking ? "恢复本地键盘" : "屏蔽本地键盘";
-            _msStatus.Text = MouseBlocking ? "鼠标：已屏蔽（本地鼠标无反应）" : "鼠标：未屏蔽";
+            _msStatus.Text = MouseBlocking ? (_devMsOff ? "鼠标：已屏蔽（设备已禁用）" : "鼠标：已屏蔽（本地鼠标无反应）") : "鼠标：未屏蔽";
             _msStatus.ForeColor = MouseBlocking ? Color.Firebrick : Color.ForestGreen;
             _msToggle.Text = MouseBlocking ? "恢复本地鼠标" : "屏蔽本地鼠标";
             _allToggle.Text = (Blocking && MouseBlocking) ? "全部恢复" : "全部屏蔽（键盘 + 鼠标）";
@@ -320,6 +329,109 @@ namespace KeyBlock
             _tray.Text = "键盘" + (Blocking ? "已屏蔽" : "未屏蔽") + " / 鼠标" + (MouseBlocking ? "已屏蔽" : "未屏蔽");
             _tray.Icon = any ? _iconOn : _iconOff;
             Icon = any ? _iconOn : _iconOff;
+        }
+
+        // ---- device-level blocking: disable the physical devices in the driver layer ----
+        private static readonly Guid GUID_CLASS_KEYBOARD = new Guid("{4D36E96B-E325-11CE-BFC1-08002BE10318}");
+        private static readonly Guid GUID_CLASS_MOUSE = new Guid("{4D36E96F-E325-11CE-BFC1-08002BE10318}");
+        private const uint DIGCF_PRESENT = 0x00000002;
+        private const uint CM_DISABLE_PERSIST = 0x00000001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public UIntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, string enumerator, IntPtr hwndParent, uint flags);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiEnumDeviceInfo(IntPtr deviceInfoSet, uint memberIndex, ref SP_DEVINFO_DATA deviceInfoData);
+        [DllImport("setupapi.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern bool SetupDiGetDeviceInstanceId(IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData, StringBuilder deviceInstanceId, uint deviceInstanceIdSize, out uint requiredSize);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+        [DllImport("cfgmgr32.dll")]
+        private static extern uint CM_Disable_DevNode(uint devInst, uint flags);
+        [DllImport("cfgmgr32.dll")]
+        private static extern uint CM_Enable_DevNode(uint devInst, uint flags);
+
+        private static void LogDev(string msg)
+        {
+            try
+            {
+                string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "KeyBlock.log");
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + "\r\n", Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        // Enables/disables every present device of a class, except virtual/streaming ones.
+        private static bool SetClassDevices(Guid cls, bool enable, out int count, out uint lastErr)
+        {
+            count = 0; lastErr = 0;
+            IntPtr set = SetupDiGetClassDevs(ref cls, null, IntPtr.Zero, DIGCF_PRESENT);
+            if (set == new IntPtr(-1)) { lastErr = 0xFFFF; return false; }
+            try
+            {
+                uint i = 0;
+                while (true)
+                {
+                    SP_DEVINFO_DATA d = new SP_DEVINFO_DATA();
+                    d.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+                    if (!SetupDiEnumDeviceInfo(set, i, ref d)) break;
+                    i++;
+                    StringBuilder sb = new StringBuilder(512);
+                    uint req;
+                    string id = "";
+                    if (SetupDiGetDeviceInstanceId(set, ref d, sb, (uint)sb.Capacity, out req)) id = sb.ToString();
+                    string up = id.ToUpperInvariant();
+                    if (up.StartsWith("ROOT\\") || up.Contains("VIRTUAL") || up.Contains("VIGEM") || up.Contains("SUNSHINE")) continue;
+                    uint cr = enable ? CM_Enable_DevNode(d.DevInst, 0) : CM_Disable_DevNode(d.DevInst, CM_DISABLE_PERSIST);
+                    if (cr == 0) count++; else lastErr = cr;
+                }
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+            return count > 0;
+        }
+
+        // Drives the driver-layer state toward the hook state. Safe to call repeatedly.
+        private void ApplyDevices()
+        {
+            lock (_devLock)
+            {
+                try
+                {
+                    if (Blocking && !_devKbOff)
+                    {
+                        int n; uint err;
+                        if (SetClassDevices(GUID_CLASS_KEYBOARD, false, out n, out err)) { _devKbOff = true; LogDev("KB devices DISABLED x" + n); }
+                        else LogDev("KB disable FAILED lastCR=" + err);
+                    }
+                    else if (!Blocking && _devKbOff)
+                    {
+                        int n; uint err;
+                        if (SetClassDevices(GUID_CLASS_KEYBOARD, true, out n, out err)) { _devKbOff = false; LogDev("KB devices ENABLED x" + n); }
+                        else LogDev("KB enable FAILED lastCR=" + err);
+                    }
+                    if (MouseBlocking && !_devMsOff)
+                    {
+                        int n; uint err;
+                        if (SetClassDevices(GUID_CLASS_MOUSE, false, out n, out err)) { _devMsOff = true; LogDev("MS devices DISABLED x" + n); }
+                        else LogDev("MS disable FAILED lastCR=" + err);
+                    }
+                    else if (!MouseBlocking && _devMsOff)
+                    {
+                        int n; uint err;
+                        if (SetClassDevices(GUID_CLASS_MOUSE, true, out n, out err)) { _devMsOff = false; LogDev("MS devices ENABLED x" + n); }
+                        else LogDev("MS enable FAILED lastCR=" + err);
+                    }
+                }
+                catch (Exception ex) { LogDev("ApplyDevices EX " + ex.Message); }
+            }
         }
 
         // ---- remote control: the web variable is the source of truth ----
@@ -458,9 +570,10 @@ namespace KeyBlock
             t.Start();
         }
 
-        private static string StateString()
+        private string StateString()
         {
-            return "KB=" + (Blocking ? "ON" : "OFF") + " MOUSE=" + (MouseBlocking ? "ON" : "OFF");
+            return "KB=" + (Blocking ? "ON" : "OFF") + " MOUSE=" + (MouseBlocking ? "ON" : "OFF")
+                + " DEVKB=" + (_devKbOff ? "DISABLED" : "ENABLED") + " DEVMS=" + (_devMsOff ? "DISABLED" : "ENABLED");
         }
     }
 }
