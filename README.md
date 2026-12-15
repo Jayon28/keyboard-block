@@ -21,7 +21,7 @@ A tiny one-click tool to block your local physical keyboard & mouse (cat-proof y
 - 鼠标屏蔽同样只拦物理鼠标（移动 / 按键 / 滚轮），串流注入的鼠标照常
 - `Ctrl+Alt+Del` 是 Windows 安全组合，任何程序都拦不住，永远是逃生门
 - 带一个命名管道控制口（`KeyBlockPipe`），命令：`KBON` / `KBOFF` / `MSON` / `MSOFF` / `STATUS`（`STATUS` 回 `KB=ON/OFF MOUSE=ON/OFF`）
-- **网页远程控制**（见下节）：程序每 1 秒同步一次云端变量，手机网页上拨开关，家里电脑随即跟随
+- **网页远程控制**（见下节）：程序通过 WebSocket 长连接实时接收云端状态推送，手机网页上拨开关，家里电脑立即跟随（不再轮询）
 
 ## 网页远程控制 / Web remote control
 

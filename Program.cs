@@ -4,7 +4,10 @@ using System.Drawing;
 using System.IO;
 using System.IO.Pipes;
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -436,44 +439,219 @@ namespace KeyBlock
 
         // ---- remote control: the web variable is the source of truth ----
 
+        // ---- remote sync via WebSocket push (server pushes state changes; no polling) ----
+        private volatile Stream _wsStream;
+        private readonly object _wsSendLock = new object();
+        private volatile int _wsSession = 0;
+
         private void StartRemotePoll()
         {
             if (_endpoint.Length == 0 || _key.Length == 0) return;
-            Thread t = new Thread(delegate ()
-            {
-                int fails = 0;
-                while (!_reallyClose)
-                {
-                    try
-                    {
-                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(_endpoint.TrimEnd('/') + "/state");
-                        req.Method = "GET";
-                        req.Headers["X-Key"] = _key;
-                        req.Timeout = 2500;
-                        req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
-                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                        using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                        {
-                            string body = sr.ReadToEnd();
-                            bool kb = body.Contains("\"kb\":true");
-                            bool ms = body.Contains("\"mouse\":true");
-                            fails = 0;
-                            _remoteState = "已连接（每秒同步）";
-                            if (kb != Blocking) SetBlocking(kb, false);
-                            if (ms != MouseBlocking) SetMouseBlocking(ms, false);
-                            RefreshUi();
-                        }
-                    }
-                    catch
-                    {
-                        fails++;
-                        if (fails >= 3) { _remoteState = "连接失败，保留当前状态"; RefreshUi(); }
-                    }
-                    Thread.Sleep(1000);
-                }
-            });
+            Thread t = new Thread(RemoteWsLoop);
             t.IsBackground = true;
             t.Start();
+        }
+
+        private void RemoteWsLoop()
+        {
+            int backoff = 1000;
+            int fails = 0;
+            while (!_reallyClose)
+            {
+                try
+                {
+                    RunWsSession();
+                    backoff = 1000;
+                    fails = 0;
+                }
+                catch (Exception ex)
+                {
+                    fails++;
+                    LogDev("WS session ended: " + ex.Message);
+                    if (fails >= 3) { _remoteState = "连接失败，保留当前状态"; RefreshUi(); }
+                }
+                if (_reallyClose) break;
+                Thread.Sleep(backoff);
+                backoff = Math.Min(backoff * 2, 30000);
+            }
+        }
+
+        private void ApplyRemoteState(string body)
+        {
+            bool kb = body.Contains("\"kb\":true");
+            bool ms = body.Contains("\"mouse\":true");
+            if (kb != Blocking) SetBlocking(kb, false);
+            if (ms != MouseBlocking) SetMouseBlocking(ms, false);
+            RefreshUi();
+        }
+
+        // One WebSocket session: connect, handshake, then read frames until the connection dies.
+        private void RunWsSession()
+        {
+            Uri uri = new Uri(_endpoint.TrimEnd('/'));
+            string host = uri.Host;
+            int port = uri.Port > 0 ? uri.Port : 443;
+            bool tls = uri.Scheme == "https" || uri.Scheme == "wss";
+            int session = ++_wsSession;
+            using (TcpClient tcp = new TcpClient())
+            {
+                tcp.Connect(host, port);
+                Stream stream = tcp.GetStream();
+                if (tls)
+                {
+                    SslStream ssl = new SslStream(stream, false);
+                    ssl.AuthenticateAsClient(host);
+                    stream = ssl;
+                }
+                stream.ReadTimeout = 70000;
+                stream.WriteTimeout = 10000;
+
+                // HTTP Upgrade handshake
+                byte[] keyBytes = new byte[16];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) { rng.GetBytes(keyBytes); }
+                string req =
+                    "GET /ws HTTP/1.1\r\n" +
+                    "Host: " + host + "\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Sec-WebSocket-Key: " + Convert.ToBase64String(keyBytes) + "\r\n" +
+                    "Sec-WebSocket-Version: 13\r\n" +
+                    "X-Key: " + _key + "\r\n\r\n";
+                byte[] reqBytes = Encoding.ASCII.GetBytes(req);
+                stream.Write(reqBytes, 0, reqBytes.Length);
+                stream.Flush();
+                string headers = ReadHttpHeaders(stream);
+                if (!headers.Contains("101")) throw new IOException("WS handshake failed: " + FirstLine(headers));
+
+                _wsStream = stream;
+                _remoteState = "已连接（实时推送）";
+                RefreshUi();
+                LogDev("WS connected");
+                Thread hb = new Thread(delegate () { WsHeartbeat(session); });
+                hb.IsBackground = true;
+                hb.Start();
+                try
+                {
+                    WsReadLoop(stream);
+                }
+                finally
+                {
+                    _wsStream = null;
+                }
+            }
+        }
+
+        private void WsHeartbeat(int session)
+        {
+            while (!_reallyClose && session == _wsSession && _wsStream != null)
+            {
+                Thread.Sleep(25000);
+                if (_reallyClose || session != _wsSession || _wsStream == null) break;
+                try { SendWsFrame(0x1, Encoding.UTF8.GetBytes("ping")); }
+                catch { break; }
+            }
+        }
+
+        private void WsReadLoop(Stream stream)
+        {
+            MemoryStream payload = new MemoryStream();
+            while (!_reallyClose)
+            {
+                byte[] h = ReadExact(stream, 2);
+                bool fin = (h[0] & 0x80) != 0;
+                int opcode = h[0] & 0x0F;
+                bool masked = (h[1] & 0x80) != 0;
+                long len = h[1] & 0x7F;
+                if (len == 126) { byte[] e = ReadExact(stream, 2); len = (e[0] << 8) | e[1]; }
+                else if (len == 127)
+                {
+                    byte[] e = ReadExact(stream, 8);
+                    len = 0;
+                    for (int i = 0; i < 8; i++) len = (len << 8) | e[i];
+                }
+                if (len < 0 || len > 1048576) throw new IOException("WS frame too large");
+                byte[] mask = masked ? ReadExact(stream, 4) : null;
+                byte[] data = ReadExact(stream, (int)len);
+                if (masked) for (int i = 0; i < data.Length; i++) data[i] = (byte)(data[i] ^ mask[i % 4]);
+                if (opcode == 0x8) throw new IOException("WS closed by server");
+                if (opcode == 0x9) { SendWsFrame(0xA, data); continue; }
+                if (opcode == 0xA) continue;
+                if (opcode == 0x1 || opcode == 0x2 || opcode == 0x0)
+                {
+                    payload.Write(data, 0, data.Length);
+                    if (fin)
+                    {
+                        string body = Encoding.UTF8.GetString(payload.ToArray());
+                        payload.SetLength(0);
+                        if (body.Contains("\"kb\"")) ApplyRemoteState(body);
+                    }
+                }
+            }
+        }
+
+        private void SendWsFrame(byte opcode, byte[] payload)
+        {
+            Stream s = _wsStream;
+            if (s == null) throw new IOException("WS not connected");
+            lock (_wsSendLock)
+            {
+                byte[] mask = new byte[4];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) { rng.GetBytes(mask); }
+                MemoryStream ms = new MemoryStream();
+                ms.WriteByte((byte)(0x80 | opcode));
+                if (payload.Length < 126) { ms.WriteByte((byte)(0x80 | payload.Length)); }
+                else if (payload.Length <= 65535)
+                {
+                    ms.WriteByte(0x80 | 126);
+                    ms.WriteByte((byte)(payload.Length >> 8));
+                    ms.WriteByte((byte)(payload.Length & 0xFF));
+                }
+                else
+                {
+                    ms.WriteByte(0x80 | 127);
+                    for (int i = 7; i >= 0; i--) ms.WriteByte((byte)(payload.Length >> (8 * i)));
+                }
+                ms.Write(mask, 0, 4);
+                for (int i = 0; i < payload.Length; i++) ms.WriteByte((byte)(payload[i] ^ mask[i % 4]));
+                byte[] frame = ms.ToArray();
+                s.Write(frame, 0, frame.Length);
+                s.Flush();
+            }
+        }
+
+        private static byte[] ReadExact(Stream s, int n)
+        {
+            byte[] buf = new byte[n];
+            int off = 0;
+            while (off < n)
+            {
+                int r = s.Read(buf, off, n - off);
+                if (r <= 0) throw new IOException("WS stream closed");
+                off += r;
+            }
+            return buf;
+        }
+
+        private static string ReadHttpHeaders(Stream s)
+        {
+            MemoryStream ms = new MemoryStream();
+            int matched = 0;
+            byte[] end = { 13, 10, 13, 10 };
+            while (ms.Length < 16384)
+            {
+                int b = s.ReadByte();
+                if (b < 0) break;
+                ms.WriteByte((byte)b);
+                if (b == end[matched]) { matched++; if (matched == 4) break; }
+                else matched = (b == 13) ? 1 : 0;
+            }
+            return Encoding.ASCII.GetString(ms.ToArray());
+        }
+
+        private static string FirstLine(string s)
+        {
+            int i = s.IndexOf('\r');
+            return i >= 0 ? s.Substring(0, i) : s;
         }
 
         private void PushRemote(string json)

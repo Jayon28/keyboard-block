@@ -25,7 +25,7 @@ const PAGE = `<!DOCTYPE html>
 </head>
 <body>
 <h1>键盘 / 鼠标远程开关</h1>
-<div class="sub">开关打开 = 屏蔽本机物理设备（串流输入不受影响）。电脑端每 1 秒同步一次。</div>
+<div class="sub">开关打开 = 屏蔽本机物理设备（串流输入不受影响）。电脑端实时推送，拨动立即生效。</div>
 
 <div class="card">
   <div><div class="name">本地键盘</div><div class="state" id="kbState">读取中…</div></div>
@@ -52,7 +52,7 @@ if (KEY) { localStorage.setItem('kbkey', KEY); history.replaceState(null, '', lo
 const $ = id => document.getElementById(id);
 function showKeyRow() { $('keyrow').style.display = 'block'; }
 if (!KEY) showKeyRow();
-$('key').addEventListener('change', e => { KEY = e.target.value.trim(); localStorage.setItem('kbkey', KEY); refresh(); });
+$('key').addEventListener('change', e => { KEY = e.target.value.trim(); localStorage.setItem('kbkey', KEY); connectWs(); refresh(); });
 
 async function api(path, opts) {
   opts = opts || {};
@@ -73,8 +73,19 @@ function render(s) {
   $('allState').textContent = (s.kb && s.mouse) ? '已全部屏蔽' : '键盘 + 鼠标一起';
   $('allState').className = 'state' + ((s.kb && s.mouse) ? ' on' : '');
 }
-async function refresh() {
+let ws = null, wsOpen = false;
+function connectWs() {
   if (!KEY) return;
+  try { if (ws) ws.close(); } catch (e) {}
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(proto + location.host + '/ws?k=' + encodeURIComponent(KEY));
+  ws.onopen = () => { wsOpen = true; $('err').textContent = ''; };
+  ws.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch (e) {} };
+  ws.onclose = () => { wsOpen = false; setTimeout(connectWs, 5000); };
+  ws.onerror = () => { wsOpen = false; try { ws.close(); } catch (e) {} };
+}
+async function refresh() {
+  if (!KEY || wsOpen) return;
   try { render(await api('/state')); $('err').textContent = ''; }
   catch (e) { $('err').textContent = '读取失败：' + e.message; }
 }
@@ -85,6 +96,7 @@ async function setVar(patch) {
 $('kb').addEventListener('change', e => setVar({ kb: e.target.checked }));
 $('ms').addEventListener('change', e => setVar({ mouse: e.target.checked }));
 $('all').addEventListener('change', e => setVar({ kb: e.target.checked, mouse: e.target.checked }));
+connectWs();
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -100,25 +112,52 @@ function json(obj, status) {
 
 export class StateDO {
   constructor(state, env) {
+    this.state = state;
     this.storage = state.storage;
+  }
+  async current() {
+    return (await this.storage.get('state')) || { kb: false, mouse: false };
+  }
+  broadcast(cur) {
+    const msg = JSON.stringify(cur);
+    for (const ws of this.state.getWebSockets()) {
+      try { ws.send(msg); } catch (e) {}
+    }
   }
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === '/ws') {
+      if (request.headers.get('Upgrade') !== 'websocket') {
+        return json({ error: 'expected websocket' }, 426);
+      }
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+      this.state.acceptWebSocket(server);
+      try { server.send(JSON.stringify(await this.current())); } catch (e) {}
+      return new Response(null, { status: 101, webSocket: client });
+    }
     if (url.pathname === '/state') {
-      const cur = (await this.storage.get('state')) || { kb: false, mouse: false };
-      return json(cur);
+      return json(await this.current());
     }
     if (url.pathname === '/set') {
       let patch;
       try { patch = await request.json(); } catch (e) { return json({ error: 'bad json' }, 400); }
-      const cur = (await this.storage.get('state')) || { kb: false, mouse: false };
+      const cur = await this.current();
       if (typeof patch.kb === 'boolean') cur.kb = patch.kb;
       if (typeof patch.mouse === 'boolean') cur.mouse = patch.mouse;
       await this.storage.put('state', cur);
+      this.broadcast(cur);
       return json(cur);
     }
     return json({ error: 'not found' }, 404);
   }
+  async webSocketMessage(ws, message) {
+    // Any client message (e.g. the PC client's heartbeat "ping") gets the current state back.
+    try { ws.send(JSON.stringify(await this.current())); } catch (e) {}
+  }
+  webSocketClose(ws, code, reason, wasClean) {}
+  webSocketError(ws, error) {}
 }
 
 export default {
@@ -130,7 +169,8 @@ export default {
     const key = request.headers.get('X-Key') || url.searchParams.get('k');
     if (!env.CONTROL_KEY || key !== env.CONTROL_KEY) return json({ error: 'forbidden' }, 403);
     if ((url.pathname === '/state' && request.method === 'GET') ||
-        (url.pathname === '/set' && request.method === 'POST')) {
+        (url.pathname === '/set' && request.method === 'POST') ||
+        (url.pathname === '/ws' && request.method === 'GET')) {
       const stub = env.KBDO.get(env.KBDO.idFromName('global'));
       return stub.fetch(request);
     }
