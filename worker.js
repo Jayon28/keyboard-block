@@ -21,6 +21,9 @@ const PAGE = `<!DOCTYPE html>
   #keyrow { margin-top: 20px; }
   #keyrow input { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e8eaed; }
   .err { color: #ff7b72; font-size: 13px; min-height: 18px; }
+  .bigbtn { width: 100%; padding: 14px; font-size: 16px; font-weight: 600; border-radius: 12px; border: 1px solid #30363d; background: #21262d; color: #e8eaed; cursor: pointer; }
+  .bigbtn:active { background: #d0382c; }
+  .bigbtn:disabled { opacity: .5; }
 </style>
 </head>
 <body>
@@ -39,6 +42,10 @@ const PAGE = `<!DOCTYPE html>
   <div><div class="name">全部屏蔽</div><div class="state" id="allState">键盘 + 鼠标一起</div></div>
   <label class="switch"><input type="checkbox" id="all"><span class="track"></span></label>
 </div>
+<div class="card">
+  <div><div class="name">显示器</div><div class="state" id="monState">点按钮立即关闭显示器（电脑不睡）</div></div>
+</div>
+<button class="bigbtn" id="monOff">关闭显示器</button>
 
 <div class="err" id="err"></div>
 <div id="keyrow" style="display:none">
@@ -80,7 +87,7 @@ function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   ws = new WebSocket(proto + location.host + '/ws?k=' + encodeURIComponent(KEY));
   ws.onopen = () => { wsOpen = true; $('err').textContent = ''; };
-  ws.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch (e) {} };
+  ws.onmessage = ev => { try { const s = JSON.parse(ev.data); if (!s.action) render(s); } catch (e) {} };
   ws.onclose = () => { wsOpen = false; setTimeout(connectWs, 5000); };
   ws.onerror = () => { wsOpen = false; try { ws.close(); } catch (e) {} };
 }
@@ -93,6 +100,16 @@ async function setVar(patch) {
   try { render(await api('/set', { method: 'POST', body: JSON.stringify(patch) })); $('err').textContent = ''; }
   catch (e) { $('err').textContent = '设置失败：' + e.message; refresh(); }
 }
+$('monOff').addEventListener('click', async () => {
+  const btn = $('monOff');
+  btn.disabled = true;
+  try {
+    const r = await api('/monitor-off', { method: 'POST', body: '{}' });
+    $('monState').textContent = r.notified > 0 ? '已发送，显示器应已关闭' : '电脑端不在线，没发出去';
+    $('err').textContent = '';
+  } catch (e) { $('err').textContent = '关闭显示器失败：' + e.message; }
+  setTimeout(() => { btn.disabled = false; }, 1500);
+});
 $('kb').addEventListener('change', e => setVar({ kb: e.target.checked }));
 $('ms').addEventListener('change', e => setVar({ mouse: e.target.checked }));
 $('all').addEventListener('change', e => setVar({ kb: e.target.checked, mouse: e.target.checked }));
@@ -124,6 +141,14 @@ export class StateDO {
       try { ws.send(msg); } catch (e) {}
     }
   }
+  broadcastCommand(cmd) {
+    const msg = JSON.stringify(cmd);
+    let n = 0;
+    for (const ws of this.state.getWebSockets()) {
+      try { ws.send(msg); n++; } catch (e) {}
+    }
+    return n;
+  }
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/ws') {
@@ -150,6 +175,12 @@ export class StateDO {
       this.broadcast(cur);
       return json(cur);
     }
+    if (url.pathname === '/monitor-off') {
+      // One-shot command: broadcast only to currently connected clients, never stored,
+      // so a reconnecting client never fires a stale monitor-off.
+      const notified = this.broadcastCommand({ action: 'monitor_off', ts: Date.now() });
+      return json({ ok: true, notified });
+    }
     return json({ error: 'not found' }, 404);
   }
   async webSocketMessage(ws, message) {
@@ -170,6 +201,7 @@ export default {
     if (!env.CONTROL_KEY || key !== env.CONTROL_KEY) return json({ error: 'forbidden' }, 403);
     if ((url.pathname === '/state' && request.method === 'GET') ||
         (url.pathname === '/set' && request.method === 'POST') ||
+        (url.pathname === '/monitor-off' && request.method === 'POST') ||
         (url.pathname === '/ws' && request.method === 'GET')) {
       const stub = env.KBDO.get(env.KBDO.idFromName('global'));
       return stub.fetch(request);

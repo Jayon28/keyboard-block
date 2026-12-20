@@ -81,6 +81,7 @@ namespace KeyBlock
         private Label _msStatus;
         private Button _msToggle;
         private Button _allToggle;
+        private Button _monitorToggle;
         private Label _remote;
         private NotifyIcon _tray;
         private bool _reallyClose = false;
@@ -104,7 +105,7 @@ namespace KeyBlock
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             StartPosition = FormStartPosition.Manual;
             Location = new Point(60, 60);
-            Size = new Size(330, 356);
+            Size = new Size(330, 410);
             TopMost = true;
             ShowInTaskbar = false;
             MinimizeBox = false;
@@ -148,9 +149,17 @@ namespace KeyBlock
             _allToggle.Click += delegate { SetAll(!(Blocking && MouseBlocking), true); };
             Controls.Add(_allToggle);
 
+            _monitorToggle = new Button();
+            _monitorToggle.Text = "关闭显示器";
+            _monitorToggle.Location = new Point(16, 216);
+            _monitorToggle.Size = new Size(298, 42);
+            _monitorToggle.Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold);
+            _monitorToggle.Click += delegate { TurnOffMonitor(); };
+            Controls.Add(_monitorToggle);
+
             _remote = new Label();
             _remote.Text = "远程：未配置";
-            _remote.Location = new Point(16, 218);
+            _remote.Location = new Point(16, 272);
             _remote.Size = new Size(300, 20);
             _remote.Font = new Font("Microsoft YaHei UI", 9f);
             _remote.ForeColor = Color.DimGray;
@@ -158,8 +167,8 @@ namespace KeyBlock
 
             Label hint = new Label();
             hint.Text = "屏蔽只拦本机物理设备；Sunshine/Moonlight 串流输入不受影响。\r\n键盘鼠标都屏蔽时，用手机上的远程开关页恢复；Ctrl+Alt+Del 永远有效。\r\n点 X 缩到托盘。";
-            hint.Location = new Point(16, 242);
-            hint.Size = new Size(300, 58);
+            hint.Location = new Point(16, 296);
+            hint.Size = new Size(300, 66);
             hint.Font = new Font("Microsoft YaHei UI", 8.5f);
             hint.ForeColor = Color.DimGray;
             Controls.Add(hint);
@@ -176,6 +185,7 @@ namespace KeyBlock
             menu.Items.Add("切换键盘屏蔽", null, delegate { SetBlocking(!Blocking, true); });
             menu.Items.Add("切换鼠标屏蔽", null, delegate { SetMouseBlocking(!MouseBlocking, true); });
             menu.Items.Add("全部屏蔽 / 恢复", null, delegate { SetAll(!(Blocking && MouseBlocking), true); });
+            menu.Items.Add("关闭显示器", null, delegate { TurnOffMonitor(); });
             menu.Items.Add("显示窗口", null, delegate { ShowWindow(); });
             menu.Items.Add("退出", null, delegate { _reallyClose = true; Close(); });
             _tray.ContextMenuStrip = menu;
@@ -311,6 +321,28 @@ namespace KeyBlock
             ApplyDevices();
             if (pushRemote) PushRemote("{\"kb\":" + (on ? "true" : "false") + ",\"mouse\":" + (on ? "true" : "false") + "}");
             RefreshUi();
+        }
+
+        // ---- one-shot action: turn the physical monitor(s) off (PC stays awake) ----
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+        public void TurnOffMonitor()
+        {
+            // Must run on the UI thread: the broadcast only reaches the interactive desktop from there.
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(TurnOffMonitor)); return; }
+                catch { /* handle not ready yet: fall through and send from this thread */ }
+            }
+            try
+            {
+                IntPtr result;
+                // HWND_BROADCAST=0xFFFF, WM_SYSCOMMAND=0x0112, SC_MONITORPOWER=0xF170, lParam 2 = power off
+                SendMessageTimeout((IntPtr)65535, 274, (IntPtr)61808, (IntPtr)2, 2, 2000, out result);
+                LogDev("monitor off sent");
+            }
+            catch (Exception ex) { LogDev("monitor off failed: " + ex.Message); }
         }
 
         private void RefreshUi()
@@ -583,7 +615,8 @@ namespace KeyBlock
                     {
                         string body = Encoding.UTF8.GetString(payload.ToArray());
                         payload.SetLength(0);
-                        if (body.Contains("\"kb\"")) ApplyRemoteState(body);
+                        if (body.Contains("\"action\":\"monitor_off\"")) { LogDev("WS: monitor_off command received"); TurnOffMonitor(); }
+                        else if (body.Contains("\"kb\"")) ApplyRemoteState(body);
                     }
                 }
             }
@@ -734,6 +767,7 @@ namespace KeyBlock
                                 else if (cmd == "MSON") { SetMouseBlocking(true, true); resp = "OK " + StateString(); }
                                 else if (cmd == "MSOFF") { SetMouseBlocking(false, true); resp = "OK " + StateString(); }
                                 else if (cmd == "MSTOGGLE") { SetMouseBlocking(!MouseBlocking, true); resp = "OK " + StateString(); }
+                                else if (cmd == "MONITOROFF") { TurnOffMonitor(); resp = "OK MONITOR_OFF " + StateString(); }
                                 else if (cmd == "ALLON") { SetAll(true, true); resp = "OK " + StateString(); }
                                 else if (cmd == "ALLOFF") { SetAll(false, true); resp = "OK " + StateString(); }
                                 sw.WriteLine(resp);
